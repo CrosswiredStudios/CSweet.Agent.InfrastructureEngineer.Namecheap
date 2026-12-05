@@ -5,6 +5,36 @@ namespace CSweet.Agent.InfrastructureEngineer.Namecheap.Tests;
 
 public sealed class NamecheapInfrastructureEngineerAgentTests
 {
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("Approved", "CheckoutRequired")]
+    [InlineData("Pending", "AwaitingApproval")]
+    public async Task DomainQuoteUsesPlatformApproval(string status, string expected)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var env = new InfrastructureEnvironment(Guid.NewGuid(), Guid.NewGuid(), "namecheap", "studio", "test", 1, null, null, now, now, now);
+        var read = Guid.NewGuid();
+        var purchase = Guid.NewGuid();
+        var checkouts = 0;
+        var runtime = new AgentTestRuntime()
+            .RegisterCapability<InfrastructureEnvironmentReadRequest, IReadOnlyList<InfrastructureEnvironment>>(InfrastructureCapabilityNames.EnvironmentRead, (_, _) => Task.FromResult<IReadOnlyList<InfrastructureEnvironment>>([env]))
+            .RegisterCapability<InfrastructureChangeProposalRequest, InfrastructureChangeSet>(InfrastructureCapabilityNames.ChangePropose, (r, _) =>
+                Task.FromResult(new InfrastructureChangeSet(r.FiscalImpact.HasFiscalImpact ? purchase : read, env.Id, r.Summary, "quote",
+                    r.FiscalImpact.HasFiscalImpact ? status : "Approved", r.Operations, r.FiscalImpact, [], r.ExpiresAt, now, now)))
+            .RegisterCapability<InfrastructureOperationExecuteRequest, IReadOnlyList<InfrastructureOperationReceipt>>(InfrastructureCapabilityNames.OperationExecute, (r, _) =>
+            {
+                var availability = r.ChangeSetId == read;
+                if (!availability) { Assert.Equal(purchase, r.ChangeSetId); checkouts++; }
+                var result = availability ? JsonSerializer.SerializeToElement(new { results = new[] { new { domain = "example.com", result = "available", price = new { currency = "USD", amount = 10 } } } }) :
+                    JsonSerializer.SerializeToElement(new { checkoutAction = new { uri = "/approved-checkout" } });
+                return Task.FromResult<IReadOnlyList<InfrastructureOperationReceipt>>([new(Guid.NewGuid(), r.ChangeSetId, "namecheap", "Succeeded", result, null, null, "test", now, now)]);
+            });
+        var answer = await new CSweet.Agent.Testing.AgentTestHost(new NamecheapInfrastructureEngineerAgent(), runtime)
+            .ExecuteCapabilityAsync(NamecheapInfrastructureEngineerAgent.PrimaryCapability, new NamecheapConversationRequest("Buy example.com"));
+        Assert.True(answer.Succeeded, answer.Error);
+        Assert.Equal(expected, answer.Value!.Value.GetProperty("status").GetString());
+        Assert.Equal(purchase, answer.Value.Value.GetProperty("approvalId").GetGuid());
+        Assert.Equal(status == "Approved" ? 1 : 0, checkouts);
+    }
     [Fact]
     public async Task CheckIn_IsDeterministicAndNeedsNoProviderCredential()
     {

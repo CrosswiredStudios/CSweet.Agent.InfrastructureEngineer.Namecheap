@@ -25,7 +25,7 @@ public sealed partial class NamecheapInfrastructureEngineerAgent : CSweetAgentBa
     public const string PublicSiteVerify = "namecheap.public-site.verify.v1";
 
     public override string AgentId => "com.csweet.infrastructure-engineer.namecheap";
-    public override string Version => "0.3.2";
+    public override string Version => "0.3.3";
 
     protected override AgentConfigurationBuilder Configure(AgentConfigurationBuilder builder) => builder
         .LlmProvider("llmProvider", "Language model provider", true,
@@ -114,14 +114,7 @@ public sealed partial class NamecheapInfrastructureEngineerAgent : CSweetAgentBa
             var latest = changes.FirstOrDefault();
             if (latest?.Status == "Approved")
             {
-                var receipts = await context.Platform.Infrastructure.ExecuteApprovedChangeAsync(
-                    new(latest.Id, latest.PayloadHash), token);
-                var action = receipts.Select(x => FindCheckoutAction(x.SanitizedResult)).FirstOrDefault(x => x is not null);
-                var message = action is null
-                    ? $"The latest change, '{latest.Summary}', is approved and has a verified operation receipt."
-                    : $"The latest change is approved. Continue with the platform-owned checkout action: {action}";
-                return new(message, action is null ? "Approved" : "CheckoutRequired", latest.Id,
-                    JsonSerializer.SerializeToElement(receipts));
+                return await ApprovedResultAsync(context, latest, token);
             }
             return new(latest is null ? "No provider changes have been proposed yet." :
                 $"The latest change, '{latest.Summary}', is {latest.Status}.", "Status",
@@ -175,7 +168,8 @@ public sealed partial class NamecheapInfrastructureEngineerAgent : CSweetAgentBa
             var change = await ProposeAsync(context, environment.Id,
                 $"Register {domain} for {years} year(s), maximum {quote.Currency} {quote.Amount:0.00}, privacy high/included where eligible, auto-renew explicitly {(renew ? "enabled" : "disabled")}.",
                 [operation], new(true, quote.Amount, quote.Amount, quote.Currency, renew, "registration term", "WithinBudget"), token);
-            return Await(change, "Approval creates a hosted Namecheap consent link only; it does not charge or register the domain.");
+            return change.Status == "Approved" ? await ApprovedResultAsync(context, change, token) :
+                Await(change, "Approval creates a hosted Namecheap consent link only; it does not charge or register the domain.");
         }
 
         if (lower.Contains("search") || lower.Contains("available") || lower.Contains("check domain"))
@@ -286,6 +280,15 @@ public sealed partial class NamecheapInfrastructureEngineerAgent : CSweetAgentBa
         CancellationToken token) => context.Platform.Infrastructure.ProposeChangeAsync(new(environmentId, null, null,
             summary, operations, fiscal, "Reconcile provider state and reverse only the exact changed records/files when supported.",
             DateTimeOffset.UtcNow.AddMinutes(fiscal.HasFiscalImpact ? 20 : 60), $"proposal:{Hash(summary)}"), token);
+
+    private static async Task<NamecheapConversationResponse> ApprovedResultAsync(AgentRuntimeContext context, InfrastructureChangeSet change, CancellationToken token)
+    {
+        var receipts = await context.Platform.Infrastructure.ExecuteApprovedChangeAsync(new(change.Id, change.PayloadHash), token);
+        var action = receipts.Select(x => FindCheckoutAction(x.SanitizedResult)).FirstOrDefault(x => x is not null);
+        return new(action is null ? $"The approved change '{change.Summary}' has an operation receipt." :
+            $"Continue with the approved Namecheap checkout at {action}", action is null ? "Approved" : "CheckoutRequired",
+            change.Id, JsonSerializer.SerializeToElement(receipts));
+    }
 
     private static NamecheapConversationResponse Await(InfrastructureChangeSet change, string message) =>
         new(message, "AwaitingApproval", change.Id, JsonSerializer.SerializeToElement(change));
